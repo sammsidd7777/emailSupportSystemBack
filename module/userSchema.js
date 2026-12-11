@@ -90,6 +90,11 @@ const userSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+
+    Avatar: {
+      type: String,
+      default: null,
+    },
   },
   {
     timestamps: true,
