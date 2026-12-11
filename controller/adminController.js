@@ -7,8 +7,11 @@ const { createAgentAssignmentEmail, createCustomerAssignmentEmail } = require(".
 
 const adminDashboard = async (req, res, next) => {
   try {
-    // Total tickets
-    const totalTicket = await TICKET.find().sort({ createdAt: -1 });
+    // Total tickets (populated & sorted latest first)
+    const totalTicket = await TICKET.find()
+      .populate("AssignedTo", "Name Email AgentRole Role")
+      .populate("RequesterId", "Name Email")
+      .sort({ createdAt: -1 });
 
     // Total users and support agents
     const totalUser = await USER.countDocuments({
@@ -25,43 +28,49 @@ const adminDashboard = async (req, res, next) => {
     );
 
     const unAssinTicket = totalTicket.filter(
-      (ticket) => !ticket.AssignedTo
+      (ticket) =>
+        !ticket.AssignedTo &&
+        !["resolved", "closed"].includes(
+          String(ticket.Status || "").toLowerCase().replaceAll("_", " ").trim()
+        )
     );
 
-    // Ticket status counts
-    const resolvedTickets = totalTicket.filter((ticket) =>
-      ["resolved", "closed"].includes(
-        String(ticket.Status || "").toLowerCase().replaceAll("_", " ")
-      )
+    const normStatus = (ticket) =>
+      String(ticket.Status || "open")
+        .toLowerCase()
+        .replaceAll("_", " ")
+        .trim();
+
+    // Ticket status counts (strictly separated)
+    const resolvedTickets = totalTicket.filter(
+      (ticket) => normStatus(ticket) === "resolved"
+    );
+
+    const closedTickets = totalTicket.filter(
+      (ticket) => normStatus(ticket) === "closed"
     );
 
     const openTickets = totalTicket.filter(
-      (ticket) =>
-        String(ticket.Status || "").toLowerCase() === "open"
+      (ticket) => normStatus(ticket) === "open"
     );
 
     const pendingTickets = totalTicket.filter((ticket) =>
-      ["pending", "in progress"].includes(
-        String(ticket.Status || "").toLowerCase().replaceAll("_", " ")
-      )
+      ["pending", "in progress", "progress"].includes(normStatus(ticket))
     );
 
-    // High and urgent priority tickets
-    const highUrgentTickets = totalTicket.filter((ticket) =>
-      ["high", "urgent"].includes(
-        String(ticket.Priority || "").toLowerCase()
-      )
+    // High and urgent priority tickets (active only)
+    const highUrgentTickets = totalTicket.filter(
+      (ticket) =>
+        ["high", "urgent"].includes(
+          String(ticket.Priority || "").toLowerCase()
+        ) && !["resolved", "closed"].includes(normStatus(ticket))
     );
 
-    // Resolution rate
+    // Resolution rate (resolved + closed out of total)
+    const completedCount = resolvedTickets.length + closedTickets.length;
     const resolutionRate =
       totalTicket.length > 0
-        ? Number(
-            (
-              (resolvedTickets.length / totalTicket.length) *
-              100
-            ).toFixed(2)
-          )
+        ? Number(((completedCount / totalTicket.length) * 100).toFixed(2))
         : 0;
 
     // Recent tickets: latest 5
@@ -76,6 +85,7 @@ const adminDashboard = async (req, res, next) => {
         totalUsers: totalUser,
         supportAgents: totalAgent,
         resolvedTickets: resolvedTickets.length,
+        closedTickets: closedTickets.length,
         openTickets: openTickets.length,
         pendingInProgress: pendingTickets.length,
         unassignedTickets: unAssinTicket.length,
@@ -348,16 +358,24 @@ const bulkAssignTickets = async (req, res, next) => {
 
     const agent = await USER.findById(agentId);
 
-    if (!agent) {
-      return next(new AppError("Agent not found", 404));
+    if (!agent || agent.Role !== "supportAgent") {
+      return next(new AppError("Support agent not found", 404));
+    }
+
+    if (agent.Status === false) {
+      return next(new AppError("Cannot assign tickets to an inactive agent", 400));
     }
 
     const result = await TICKET.updateMany(
-      { _id: { $in: ticketIds } },
+      {
+        _id: { $in: ticketIds },
+        Status: { $nin: ["resolved", "closed"] },
+      },
       {
         $set: {
-          AssignedTo: agentId,
+          AssignedTo: agent._id,
           Assigned: true,
+          Status: "in_progress",
         },
       }
     );
@@ -378,9 +396,10 @@ const bulkAssignTickets = async (req, res, next) => {
 
 const autoAssignTickets = async (req, res, next) => {
   try {
-    // 1. Fetch all support agents
+    // 1. Fetch all active support agents
     const agents = await USER.find({
       Role: "supportAgent",
+      Status: { $ne: false },
     });
 
     if (!agents.length) {

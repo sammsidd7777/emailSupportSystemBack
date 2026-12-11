@@ -1,17 +1,15 @@
 const express = require("express");
 const { allTicket, createTicket, assignTicket, myTicketList, getTicketById, unassignedTickets } = require("../controller/ticketController");
-const { protect } = require("../middleware/authMiddleware");
+const { protect, authorize, requireDirectUser } = require("../middleware/authMiddleware");
 
 const router = express.Router();
 
-
-
-router.get("/my-tickets",protect,myTicketList);
-router.post("/",protect,createTicket);
-router.patch("/:ticketId/assign",protect,assignTicket );
-router.get("/all-tickets",protect,allTicket);
-router.get("/unassigned-tickets",protect,unassignedTickets);
-router.get("/:id", getTicketById);
+router.get("/my-tickets", protect, myTicketList);
+router.post("/", protect, createTicket);
+router.patch("/:ticketId/assign", protect, authorize("admin"), requireDirectUser, assignTicket);
+router.get("/all-tickets", protect, allTicket);
+router.get("/unassigned-tickets", protect, unassignedTickets);
+router.get("/:id", protect, getTicketById);
 
 
 
