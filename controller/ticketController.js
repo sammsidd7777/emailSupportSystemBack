@@ -31,10 +31,16 @@ const createTicket = async (req, res, next) => {
       return next(new AppError("User not found", 404));
     }
 
-    // 3. Generate ticket number
-    const totalTicket = await TICKET.countDocuments();
-
-    const TicketNum = `TKT-${10001 + totalTicket}`;
+    // 3. Generate unique sequential ticket number (safe against deletions)
+    const latestTicket = await TICKET.findOne()
+      .sort({ createdAt: -1 })
+      .select("TicketNumber")
+      .lean();
+    const lastNumMatch = String(latestTicket?.TicketNumber || "").match(/(\d+)$/);
+    const nextNum = lastNumMatch
+      ? Math.max(10001, Number(lastNumMatch[1]) + 1)
+      : 10001 + (await TICKET.countDocuments());
+    const TicketNum = `TKT-${nextNum}`;
 
     // 4. Create ticket in MongoDB
     const ticket = await TICKET.create({
@@ -44,6 +50,7 @@ const createTicket = async (req, res, next) => {
       Priority,
       RequesterId: id,
       RequesterEmail: user.Email,
+      Assigned: false,
       Status: "open",
     });
 
@@ -186,14 +193,17 @@ const assignTicket = async (req, res, next) => {
       return next(new AppError("Agent not found", 404));
     }
 
-    // Optional: validate agent role
-    /*
     if (agent.Role !== "supportAgent") {
       return next(
         new AppError("Selected user is not a support agent", 403)
       );
     }
-    */
+
+    if (agent.Status === false) {
+      return next(
+        new AppError("Cannot assign ticket to an inactive support agent", 400)
+      );
+    }
 
     // Validate ticket status
     const currentStatus = String(ticket.Status || "")
@@ -357,7 +367,10 @@ const allTicket = async (req, res, next) => {
 
     // 3. Admin can see all tickets
     if (user.Role === "admin") {
-      totalTicket = await TICKET.find();
+      totalTicket = await TICKET.find()
+        .populate("AssignedTo", "Name Email AgentRole Role")
+        .populate("RequesterId", "Name Email")
+        .sort({ createdAt: -1 });
 
       assignTicket = totalTicket.filter((ticket) => ticket.AssignedTo);
 
@@ -368,7 +381,10 @@ const allTicket = async (req, res, next) => {
     else if (user.Role === "customer") {
       totalTicket = await TICKET.find({
         RequesterId: id,
-      });
+      })
+        .populate("AssignedTo", "Name Email AgentRole Role")
+        .populate("RequesterId", "Name Email")
+        .sort({ createdAt: -1 });
 
       assignTicket = totalTicket.filter((ticket) => ticket.AssignedTo);
 
@@ -379,7 +395,10 @@ const allTicket = async (req, res, next) => {
     else if (user.Role === "supportAgent") {
       totalTicket = await TICKET.find({
         AssignedTo: id,
-      });
+      })
+        .populate("AssignedTo", "Name Email AgentRole Role")
+        .populate("RequesterId", "Name Email")
+        .sort({ createdAt: -1 });
 
       assignTicket = totalTicket;
       unAssinTicket = [];
@@ -417,29 +436,39 @@ const unassignedTickets = async (req, res, next) => {
       return next(new AppError("User not found", 404));
     }
 
-    // 2. Admin can see all unassigned tickets
+    const unassignedQuery = {
+      $or: [{ AssignedTo: { $exists: false } }, { AssignedTo: null }],
+      Status: { $nin: ["resolved", "closed"] },
+    };
+
+    // 2. Admin can see all active unassigned tickets
     let unAssinTicket = [];
 
     if (user.Role === "admin") {
-      unAssinTicket = await TICKET.find({
-        AssignedTo: { $exists: false },
-      });
+      unAssinTicket = await TICKET.find(unassignedQuery)
+        .populate("RequesterId", "Name Email")
+        .sort({ createdAt: -1 });
     }
 
     // 3. Customer can see only their own unassigned tickets
     else if (user.Role === "customer") {
       unAssinTicket = await TICKET.find({
+        ...unassignedQuery,
         RequesterId: id,
-        AssignedTo: { $exists: false },
-      });
+      })
+        .populate("RequesterId", "Name Email")
+        .sort({ createdAt: -1 });
     }
 
-    // 4. Support agent sees unassigned tickets in their category
+    // 4. Support agent sees active unassigned tickets (optionally scoped by Category if set)
     else if (user.Role === "supportAgent") {
-      unAssinTicket = await TICKET.find({
-        AssignedTo: { $exists: false },
-        Category: user.Category,
-      });
+      const agentFilter = { ...unassignedQuery };
+      if (user.Category) {
+        agentFilter.Category = user.Category;
+      }
+      unAssinTicket = await TICKET.find(agentFilter)
+        .populate("RequesterId", "Name Email")
+        .sort({ createdAt: -1 });
     } else {
       return next(new AppError("Invalid user role", 403));
     }

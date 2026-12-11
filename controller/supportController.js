@@ -39,7 +39,10 @@ const sendEmail = require("../utils/email");
     // Fetch all tickets assigned to this agent
     const tickets = await TICKET.find({
       AssignedTo: agentId,
-    }).sort({ createdAt: -1 });
+    })
+      .populate("RequesterId", "Name Email")
+      .populate("AssignedTo", "Name Email Role")
+      .sort({ createdAt: -1 });
 
     // Calculate ticket counts by status
     const stats = {
@@ -48,6 +51,7 @@ const sendEmail = require("../utils/email");
       progress: 0,
       resolved: 0,
       closed: 0,
+      urgent: 0,
     };
 
     tickets.forEach((ticket) => {
@@ -56,6 +60,8 @@ const sendEmail = require("../utils/email");
         .toLowerCase()
         .replace(/[_-]+/g, " ")
         .replace(/\s+/g, " ");
+
+      const priority = String(ticket.Priority || "").trim().toLowerCase();
 
       if (status === "open") {
         stats.open++;
@@ -67,6 +73,13 @@ const sendEmail = require("../utils/email");
         stats.resolved++;
       } else if (status === "closed") {
         stats.closed++;
+      }
+
+      if (
+        ["urgent", "high"].includes(priority) &&
+        !["resolved", "closed"].includes(status)
+      ) {
+        stats.urgent++;
       }
     });
 
@@ -355,19 +368,26 @@ const updateTicketStatus = async (req, res, next) => {
       return next(new AppError("Authentication required.", 401));
     }
 
-    const normalizedStatus = String(status || "").toLowerCase().trim();
+    const rawStatus = String(status || "")
+      .toLowerCase()
+      .replace(/[-\s]+/g, "_")
+      .trim();
 
-    const allowedStatuses = [
-      "open",
-      "progress",
-      "resolved",
-      "closed",
-    ];
+    const statusAliases = {
+      open: "open",
+      progress: "in_progress",
+      in_progress: "in_progress",
+      inprogress: "in_progress",
+      resolved: "resolved",
+      closed: "closed",
+    };
 
-    if (!allowedStatuses.includes(normalizedStatus)) {
+    const normalizedStatus = statusAliases[rawStatus];
+
+    if (!normalizedStatus) {
       return next(
         new AppError(
-          "Invalid status. Use open, progress, resolved, or closed.",
+          "Invalid status. Use open, in_progress, resolved, or closed.",
           400
         )
       );
@@ -391,8 +411,17 @@ const updateTicketStatus = async (req, res, next) => {
       ["resolved", "closed"].includes(normalizedStatus) &&
       !["resolved", "closed"].includes(previousStatus);
 
-    // Save status first
+    // Save status and lifecycle timestamps
     ticket.Status = normalizedStatus;
+    if (normalizedStatus === "resolved") {
+      ticket.ResolvedAt = ticket.ResolvedAt || new Date();
+      ticket.ClosedAt = null;
+    } else if (normalizedStatus === "closed") {
+      ticket.ClosedAt = new Date();
+    } else {
+      ticket.ResolvedAt = null;
+      ticket.ClosedAt = null;
+    }
     await ticket.save();
 
     let emailStatus = "not_required";
@@ -575,10 +604,102 @@ const updateTicketStatus = async (req, res, next) => {
   }
 };
 
+// 6. Get unassigned tickets available to support agents
+const getAgentUnassignedTickets = async (req, res, next) => {
+  try {
+    const agentId = req.user?._id;
+    if (!agentId) {
+      return next(new AppError("Authentication required.", 401));
+    }
+
+    const agent = await USER.findById(agentId);
+    if (!agent || agent.Role !== "supportAgent") {
+      return next(
+        new AppError("Access denied. Support agent role required.", 403)
+      );
+    }
+
+    const query = {
+      $or: [{ AssignedTo: { $exists: false } }, { AssignedTo: null }],
+      Status: { $nin: ["resolved", "closed"] },
+    };
+
+    const tickets = await TICKET.find(query)
+      .populate("RequesterId", "Name Email")
+      .sort({ createdAt: -1 });
+
+    return res.status(200).json({
+      success: true,
+      count: tickets.length,
+      tickets,
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
+// 7. Claim an unassigned ticket for the logged-in support agent
+const claimTicketByAgent = async (req, res, next) => {
+  try {
+    const { ticketId } = req.params;
+    const agentId = req.user?._id;
+
+    if (!agentId) {
+      return next(new AppError("Authentication required.", 401));
+    }
+
+    if (!mongoose.Types.ObjectId.isValid(ticketId)) {
+      return next(new AppError("Invalid ticket ID.", 400));
+    }
+
+    const agent = await USER.findById(agentId);
+    if (!agent || agent.Role !== "supportAgent") {
+      return next(
+        new AppError("Access denied. Support agent role required.", 403)
+      );
+    }
+
+    const claimedTicket = await TICKET.findOneAndUpdate(
+      {
+        _id: ticketId,
+        $or: [{ AssignedTo: { $exists: false } }, { AssignedTo: null }],
+        Status: { $nin: ["resolved", "closed"] },
+      },
+      {
+        $set: {
+          AssignedTo: agent._id,
+          Assigned: true,
+          Status: "in_progress",
+        },
+      },
+      { new: true }
+    ).populate("AssignedTo", "Name Email Role AgentRole");
+
+    if (!claimedTicket) {
+      return next(
+        new AppError(
+          "Ticket is unavailable or already assigned to another agent.",
+          409
+        )
+      );
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Ticket assigned to you successfully.",
+      ticket: claimedTicket,
+    });
+  } catch (error) {
+    return next(error);
+  }
+};
+
 module.exports = {
   getMyAssignedTickets,
   getAgentTicketById,
   replyToTicketByAgent,
   updateTicketStatus,
   getAgentProfile,
+  getAgentUnassignedTickets,
+  claimTicketByAgent,
 };
