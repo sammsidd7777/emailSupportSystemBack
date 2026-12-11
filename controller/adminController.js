@@ -273,7 +273,9 @@ const deleteUser = async (req, res, next) => {
 
 const userList = async (req, res, next) => {
   try {
-    const users = await USER.find({ Role: "customer" }).sort({ createdAt: -1 });
+    const users = await USER.find({ Role: "customer" })
+      .select("-PasswordHash -OtpHash -EmailOtpHash -RefreshToken")
+      .sort({ createdAt: -1 });
     return res.status(200).json({
       success: true,  
       message: "User list fetched successfully",
@@ -315,9 +317,10 @@ const userStatusToggel = async (req, res, next) => {
 
 const agentList = async (req, res, next) => {
   try {
-    const agents = await USER.find({ Role: "supportAgent" }).sort({ createdAt: -1 });
+    const agents = await USER.find({ Role: "supportAgent" })
+      .select("-PasswordHash -OtpHash -EmailOtpHash -RefreshToken")
+      .sort({ createdAt: -1 });
 
-    console.log(agents, "agent list");
     return res.status(200).json({
       success: true,  
       message: "User list fetched successfully",

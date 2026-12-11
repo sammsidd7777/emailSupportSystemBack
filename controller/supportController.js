@@ -558,7 +558,9 @@ const updateTicketStatus = async (req, res, next) => {
       return next(new AppError("Authentication required.", 401));
     }
 
-    const agent = await USER.findById(agentId).select("-password -otp");
+    const agent = await USER.findById(agentId).select(
+      "-PasswordHash -OtpHash -EmailOtpHash -RefreshToken"
+    );
 
     if (!agent) {
       return next(new AppError("Agent not found.", 404));

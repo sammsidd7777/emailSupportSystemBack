@@ -6,6 +6,12 @@ const nodemailer = require("nodemailer");
 const transporter = require("../utils/email.js");
 const jwt = require("jsonwebtoken");
 const createAccessToken = require("../utils/jwttoken");
+const IMPERSONATION_SESSION = require("../module/impersonationSessionSchema");
+const {
+  IMPERSONATION_COOKIE_NAME,
+  getCookieOptions,
+  terminateSession,
+} = require("../utils/impersonationHelpers");
 
 require("dotenv").config();
 
@@ -133,6 +139,8 @@ const login = async (req, res, next) => {
 
     
 
+    res.clearCookie(IMPERSONATION_COOKIE_NAME, getCookieOptions());
+
     return await createAccessToken(
       user,
       res,
@@ -161,12 +169,26 @@ const refreshToken = async(req,res,next)=>{
 
 const Logout = async (req, res, next) => {
   try {
-    res.clearCookie("token", {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "lax",
-      path: "/"
-    });
+    const impToken = req.cookies?.[IMPERSONATION_COOKIE_NAME];
+    if (impToken) {
+      try {
+        const decoded = jwt.verify(impToken, process.env.JWT_SECRET);
+        if (decoded?.sid) {
+          const session = await IMPERSONATION_SESSION.findById(decoded.sid);
+          if (session && session.Status === "active") {
+            await terminateSession(session, {
+              status: "ended",
+              endReason: "admin_logout",
+            });
+          }
+        }
+      } catch {
+        // Token already invalid/expired; still clear the cookie below.
+      }
+    }
+
+    res.clearCookie("token", getCookieOptions());
+    res.clearCookie(IMPERSONATION_COOKIE_NAME, getCookieOptions());
 
     return res.status(200).json({
       success: true,
@@ -180,6 +202,11 @@ const Logout = async (req, res, next) => {
 
 const requestPasswordReset = async (req, res, next) => {
   try {
+    if (req.cookies?.[IMPERSONATION_COOKIE_NAME]) {
+      return next(
+        new AppError("Password reset is disabled during impersonation mode.", 403)
+      );
+    }
     const { Email } = req.body;
 
     if (!Email) {
@@ -247,6 +274,8 @@ const verifyOTP = async (req, res, next) => {
       user.OtpHash = undefined;
       await user.save();
 
+      res.clearCookie(IMPERSONATION_COOKIE_NAME, getCookieOptions());
+
       return createAccessToken(
         user,
         res,
@@ -267,6 +296,11 @@ const verifyOTP = async (req, res, next) => {
 
 const resetPassword = async (req, res, next) => {
   try {
+    if (req.cookies?.[IMPERSONATION_COOKIE_NAME]) {
+      return next(
+        new AppError("Password reset is disabled during impersonation mode.", 403)
+      );
+    }
     const { newPassword ,Email} = req.body;
     // const resetToken = req.cookies?.passwordResetToken;
 
