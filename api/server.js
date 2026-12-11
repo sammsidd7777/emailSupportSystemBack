@@ -20,13 +20,26 @@ const pushRoutes = require("../router/pushRoutes");
 
 const app = express();
 
+const allowedOrigins = new Set(
+  [
+    "http://localhost:5173",
+    "https://email-support-theta.vercel.app",
+    process.env.CLIENT_URL?.replace(/\/+$/, ""),
+  ].filter(Boolean)
+);
+
 app.use(
   cors({
-    origin: [
-      "http://localhost:5173",
-      "https://email-support-theta.vercel.app",
-      process.env.CLIENT_URL,
-    ].filter(Boolean),
+    origin: (origin, callback) => {
+      if (
+        !origin ||
+        allowedOrigins.has(origin) ||
+        /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)
+      ) {
+        return callback(null, true);
+      }
+      return callback(new Error(`CORS blocked for origin: ${origin}`));
+    },
     credentials: true,
   })
 );
