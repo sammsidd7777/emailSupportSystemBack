@@ -36,7 +36,7 @@ const ticketSchema = new mongoose.Schema({
     },
     Assigned:{
         type:Boolean,
-        defaul:false
+        default:false
     },
     Category: {
         type: mongoose.Schema.Types.ObjectId,

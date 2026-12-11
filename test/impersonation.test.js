@@ -202,18 +202,24 @@ before(async () => {
   USER.findById = async (id) =>
     users[String(id)] ? structuredClone(users[String(id)]) : null;
 
-  TICKET.find = () => ({
-    sort: async () => [
-      {
-        _id: "64a000000000000000000099",
-        TicketNumber: "TKT-101",
-        Subject: "Email bounce issue",
-        Status: "open",
-        Priority: "high",
-        AssignedTo: AGENT1_ID,
+  TICKET.find = () => {
+    const query = {
+      populate() {
+        return query;
       },
-    ],
-  });
+      sort: async () => [
+        {
+          _id: "64a000000000000000000099",
+          TicketNumber: "TKT-101",
+          Subject: "Email bounce issue",
+          Status: "open",
+          Priority: "high",
+          AssignedTo: AGENT1_ID,
+        },
+      ],
+    };
+    return query;
+  };
 
   IMPERSONATION_REQUEST.create = async (data) => {
     const doc = {
