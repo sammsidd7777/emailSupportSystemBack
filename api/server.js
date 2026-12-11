@@ -17,6 +17,7 @@ const userRoute = require("../router/userRoute");
 const messageRoute = require("../router/messageRoute");
 const aiRoute = require("../router/ai.routes");
 const pushRoutes = require("../router/pushRoutes");
+const themeRoute = require("../router/themeRoute");
 
 const app = express();
 
@@ -52,6 +53,7 @@ app.use("/api/users", userRoute);
 app.use("/api/messages", messageRoute);
 app.use("/api/push", pushRoutes);
 app.use("/api/ai", aiRoute);
+app.use("/api/theme", themeRoute);
 
 // Error handler must be last
 app.use(errorMiddleware);

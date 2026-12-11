@@ -1,7 +1,8 @@
 {
   "scripts": {
     "dev": "node api/server.js",
-    "start": "node api/server.js"
+    "start": "node api/server.js",
+    "test": "node --test"
   },
   "dependencies": {
     "@google/genai": "^2.32.0",
