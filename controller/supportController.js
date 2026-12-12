@@ -1,11 +1,18 @@
 
 const USER = require("../module/userSchema");
 const TICKET = require("../module/ticketSchema");
+const TICKET_TRANSFER_HISTORY = require("../module/ticketTransferHistorySchema");
 const AppError = require("../utils/AppError");
 const TICKETMESSAGE = require("../module/ticketMessageSchema");
 const mongoose = require("mongoose");
 
 const sendEmail = require("../utils/email");
+const { computeAgentAvailability } = require("../utils/agentAvailability");
+const {
+  isModelReadyOrStubbed,
+  recordTicketHistoryEvent,
+  emitTicketSocketUpdate,
+} = require("../utils/ticketHistoryHelper");
 
 
 // 1. Get tickets assigned to the logged-in agent
@@ -126,8 +133,33 @@ const getAgentTicketById = async (req, res, next) => {
     }
 
     const assignedAgentId = ticket.AssignedTo?._id || ticket.AssignedTo;
+    const isCurrentOwner = Boolean(
+      assignedAgentId && String(assignedAgentId) === String(agent._id)
+    );
 
-    if (!assignedAgentId || String(assignedAgentId) !== String(agent._id)) {
+    let isInvolved = isCurrentOwner;
+    if (!isInvolved) {
+      const origId = ticket.OriginalAssignedTo?._id || ticket.OriginalAssignedTo;
+      const escId = ticket.EscalatedBy?._id || ticket.EscalatedBy;
+      if (
+        (origId && String(origId) === String(agent._id)) ||
+        (escId && String(escId) === String(agent._id))
+      ) {
+        isInvolved = true;
+      } else if (isModelReadyOrStubbed(TICKET_TRANSFER_HISTORY)) {
+        const involvedHistory = await TICKET_TRANSFER_HISTORY.findOne({
+          ticketId: ticket._id,
+          $or: [
+            { fromAgentId: agent._id },
+            { toAgentId: agent._id },
+            { performedBy: agent._id },
+          ],
+        }).lean();
+        if (involvedHistory) isInvolved = true;
+      }
+    }
+
+    if (!isInvolved) {
       return next(
         new AppError("Ticket is not assigned to this agent.", 403)
       );
@@ -141,6 +173,7 @@ const getAgentTicketById = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       message: "Ticket fetched successfully.",
+      isCurrentOwner,
       ticket: {
         ...ticket,
         Messages: ticketMessage?.Messages || [],
@@ -423,6 +456,27 @@ const updateTicketStatus = async (req, res, next) => {
       ticket.ClosedAt = null;
     }
     await ticket.save();
+
+    if (previousStatus !== normalizedStatus) {
+      await recordTicketHistoryEvent({
+        ticketId: ticket._id,
+        actionType:
+          normalizedStatus === "resolved"
+            ? "TICKET_RESOLVED"
+            : normalizedStatus === "closed"
+            ? "TICKET_CLOSED"
+            : "STATUS_UPDATED",
+        fromAgentId: agentId,
+        toAgentId: agentId,
+        fromRole: "supportAgent",
+        toRole: normalizedStatus === "resolved" || normalizedStatus === "closed" ? "customer" : "supportAgent",
+        performedBy: agentId,
+        reason: `Status changed from ${previousStatus} to ${normalizedStatus}`,
+        priorityLevel: ticket.Priority,
+        previousStatus,
+        newStatus: normalizedStatus,
+      });
+    }
 
     let emailStatus = "not_required";
 

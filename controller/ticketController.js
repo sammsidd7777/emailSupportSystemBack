@@ -10,6 +10,12 @@ const {
   createCustomerAssignmentEmail,
 } = require("../utils/emailTemplates");
 const sendPushNotification = require("../utils/sendPushNotification");
+const { computeAgentAvailability } = require("../utils/agentAvailability");
+const {
+  recordTicketHistoryEvent,
+  emitTicketSocketUpdate,
+  safeNotifyTicketUser,
+} = require("../utils/ticketHistoryHelper");
 
 
 const createTicket = async (req, res, next) => {
@@ -52,6 +58,21 @@ const createTicket = async (req, res, next) => {
       RequesterEmail: user.Email,
       Assigned: false,
       Status: "open",
+    });
+
+    await recordTicketHistoryEvent({
+      ticketId: ticket._id,
+      actionType: "TICKET_CREATED",
+      fromAgentId: id,
+      toAgentId: null,
+      fromRole: user.Role || "customer",
+      toRole: "system",
+      performedBy: id,
+      reason: "Customer created ticket",
+      priorityLevel: Priority,
+      previousStatus: null,
+      newStatus: "open",
+      timestamp: ticket.createdAt || new Date(),
     });
 
     // The ticket is already saved. A push failure must not undo it.
@@ -186,8 +207,9 @@ const assignTicket = async (req, res, next) => {
       return next(new AppError("Ticket not found", 404));
     }
 
-    // Find selected agent
-    const agent = await USER.findById(agentId);
+    // Validate selected agent & centralized availability eligibility
+    const availability = await computeAgentAvailability(agentId);
+    const agent = availability.user || (await USER.findById(agentId));
 
     if (!agent) {
       return next(new AppError("Agent not found", 404));
@@ -220,14 +242,109 @@ const assignTicket = async (req, res, next) => {
       );
     }
 
-    // Assign ticket
-    ticket.Status = "in_progress";
-    ticket.AssignedTo = agent._id;
-    ticket.Assigned = true;
+    const previousAssignee = ticket.AssignedTo || null;
+    const previousStatus = ticket.Status;
 
-    await ticket.save();
+    // Atomic assignment guard prevents concurrent admins from overwriting each other
+    const atomicFilter = {
+      _id: ticket._id,
+      Status: { $nin: ["resolved", "closed"] },
+      ...(previousAssignee
+        ? { AssignedTo: previousAssignee }
+        : { $or: [{ AssignedTo: { $exists: false } }, { AssignedTo: null }] }),
+    };
+
+    const claimed = await TICKET.findOneAndUpdate(
+      atomicFilter,
+      {
+        $set: {
+          Status: "in_progress",
+          AssignedTo: agent._id,
+          Assigned: true,
+          ...(!ticket.OriginalAssignedTo ? { OriginalAssignedTo: agent._id } : {}),
+          ...(ticket.EscalationStatus === "ESCALATED_TO_ADMIN"
+            ? { EscalationStatus: "RETURNED_TO_AGENT" }
+            : {}),
+        },
+      },
+      { new: true }
+    );
+
+    if (!claimed) {
+      return next(
+        new AppError(
+          "Ticket assignment conflict: another admin updated this ticket concurrently.",
+          409
+        )
+      );
+    }
+
+    // Race-condition protection: recheck availability immediately after assignment
+    const postCheck = await computeAgentAvailability(agent._id);
+    if (!postCheck.eligibleForTickets) {
+      await TICKET.findOneAndUpdate(
+        { _id: ticket._id, AssignedTo: agent._id },
+        {
+          $set: {
+            AssignedTo: previousAssignee,
+            Assigned: Boolean(previousAssignee),
+            Status: previousAssignee ? previousStatus : "open",
+          },
+        }
+      );
+      return next(
+        new AppError(
+          postCheck.reason ||
+            `Agent became unavailable (${postCheck.state}) during assignment.`,
+          409
+        )
+      );
+    }
 
     console.log("Ticket assigned successfully:", ticket._id);
+
+    const isReassign = Boolean(previousAssignee) || ticket.EscalationStatus === "ESCALATED_TO_ADMIN";
+    await recordTicketHistoryEvent({
+      ticketId: ticket._id,
+      actionType: isReassign ? "ADMIN_REASSIGNED" : "ADMIN_ASSIGNED",
+      fromAgentId: previousAssignee || req.user?._id || null,
+      toAgentId: agent._id,
+      fromRole: previousAssignee ? "supportAgent" : "admin",
+      toRole: "supportAgent",
+      performedBy: req.user?._id || agent._id,
+      reason:
+        ticket.EscalationStatus === "ESCALATED_TO_ADMIN"
+          ? "Admin reassigned escalated ticket"
+          : isReassign
+          ? "Admin reassigned ticket"
+          : "Initial Admin ticket assignment",
+      priorityLevel: claimed.Priority || ticket.Priority,
+      previousStatus,
+      newStatus: "in_progress",
+    });
+
+    const io = req.app?.get("io");
+    await safeNotifyTicketUser({
+      recipientId: agent._id,
+      recipientRole: "supportAgent",
+      type: isReassign ? "TICKET_ADMIN_REASSIGNED" : "TICKET_RECEIVED",
+      title: `Ticket ${ticket.TicketNumber || ticket._id} Assigned`,
+      message: `${req.user?.Name || "Admin"} assigned ticket ${ticket.TicketNumber || ticket._id} to you.`,
+      actorId: req.user?._id || null,
+      actorName: req.user?.Name || "Admin",
+      metadata: { ticketId: String(ticket._id), ticketNumber: ticket.TicketNumber },
+    });
+
+    emitTicketSocketUpdate(io, {
+      event: "ticket:ownership-changed",
+      userIds: [previousAssignee, agent._id],
+      broadcastToAll: true,
+      payload: {
+        ticketId: String(ticket._id),
+        newOwnerId: String(agent._id),
+        previousOwnerId: previousAssignee ? String(previousAssignee) : null,
+      },
+    });
 
     // Frontend dashboard URLs
     const frontendUrl = process.env.CLIENT_URL?.replace(/\/+$/, "");

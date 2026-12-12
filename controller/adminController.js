@@ -3,6 +3,7 @@ const USER = require("../module/userSchema");
 const AppError = require("../utils/AppError");
 const sendEmail = require("../utils/email");
 const { createAgentAssignmentEmail, createCustomerAssignmentEmail } = require("../utils/emailTemplates");
+const { computeAgentAvailability } = require("../utils/agentAvailability");
 
 
 const adminDashboard = async (req, res, next) => {
@@ -329,12 +330,27 @@ const agentList = async (req, res, next) => {
   try {
     const agents = await USER.find({ Role: "supportAgent" })
       .select("-PasswordHash -OtpHash -EmailOtpHash -RefreshToken")
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const enriched = await Promise.all(
+      agents.map(async (agent) => {
+        const av = await computeAgentAvailability(agent._id);
+        return {
+          ...agent,
+          availability: {
+            state: av.state,
+            eligibleForTickets: av.eligibleForTickets,
+            reason: av.reason,
+          },
+        };
+      })
+    );
 
     return res.status(200).json({
-      success: true,  
+      success: true,
       message: "User list fetched successfully",
-      agents,
+      agents: enriched,
     });
   } catch (error) {
     return next(error);
@@ -402,8 +418,27 @@ const autoAssignTickets = async (req, res, next) => {
       Status: { $ne: false },
     });
 
-    if (!agents.length) {
+    if (!allAgents.length) {
       return next(new AppError("No agents available", 404));
+    }
+
+    const availabilityChecks = await Promise.all(
+      allAgents.map(async (a) => ({
+        agent: a,
+        availability: await computeAgentAvailability(a._id),
+      }))
+    );
+    const agents = availabilityChecks
+      .filter((entry) => entry.availability.eligibleForTickets)
+      .map((entry) => entry.agent);
+
+    if (!agents.length) {
+      return next(
+        new AppError(
+          "No checked-in available support agents are currently eligible for auto-assignment.",
+          409
+        )
+      );
     }
 
     // 2. Fetch unassigned tickets

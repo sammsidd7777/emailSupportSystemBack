@@ -6,7 +6,9 @@ const nodemailer = require("nodemailer");
 const transporter = require("../utils/email.js");
 const jwt = require("jsonwebtoken");
 const createAccessToken = require("../utils/jwttoken");
+const AGENT_SESSION = require("../module/agentSessionSchema");
 const IMPERSONATION_SESSION = require("../module/impersonationSessionSchema");
+const { computeAgentAvailability, emitAvailabilityUpdate } = require("../utils/agentAvailability");
 const {
   IMPERSONATION_COOKIE_NAME,
   getCookieOptions,
@@ -145,8 +147,9 @@ const login = async (req, res, next) => {
       user,
       res,
       "Login successful",
-      "1h",
-      60 * 60 * 1000
+      "24h",
+      24 * 60 * 60 * 1000,
+      req
     );
   } catch (error) {
     return next(error);
@@ -154,21 +157,48 @@ const login = async (req, res, next) => {
 };
 
 
-const refreshToken = async(req,res,next)=>{
+const refreshToken = async (req, res, next) => {
+  try {
+    const id = req.user?._id;
+    const user = await USER?.findById(id);
+    if (!user) {
+      return next(new AppError("User not found", 404));
+    }
 
-  const id = req.user?._id;
-
-  const user = await USER?.findById(id);
-
-  const message = "refrece token generated";
-  const tokenTime = 24 * 60 * 60 * 1000;
-  const tokenLife="1d"
-    return createAccessToken(res,user, message,tokenLife,tokenTime);
-
+    const message = "refresh token generated";
+    const tokenTime = 24 * 60 * 60 * 1000;
+    const tokenLife = "24h";
+    return createAccessToken(user, res, message, tokenLife, tokenTime, req);
+  } catch (error) {
+    return next(error);
+  }
 };
 
 const Logout = async (req, res, next) => {
   try {
+    const token = req.cookies?.token || req.cookies?.jwt;
+    let loggedOutUserId = null;
+
+    if (token) {
+      try {
+        const decodedToken = jwt.verify(token, process.env.JWT_SECRET);
+        loggedOutUserId = decodedToken?.id || null;
+        if (decodedToken?.sid) {
+          await AGENT_SESSION.updateOne(
+            { sessionId: decodedToken.sid, status: "ACTIVE" },
+            { $set: { status: "LOGGED_OUT", loggedOutAt: new Date() } }
+          );
+        } else if (loggedOutUserId) {
+          await AGENT_SESSION.updateMany(
+            { userId: loggedOutUserId, status: "ACTIVE" },
+            { $set: { status: "LOGGED_OUT", loggedOutAt: new Date() } }
+          );
+        }
+      } catch {
+        // Ignore expired/invalid token and continue logout cleanup
+      }
+    }
+
     const impToken = req.cookies?.[IMPERSONATION_COOKIE_NAME];
     if (impToken) {
       try {
@@ -189,6 +219,12 @@ const Logout = async (req, res, next) => {
 
     res.clearCookie("token", getCookieOptions());
     res.clearCookie(IMPERSONATION_COOKIE_NAME, getCookieOptions());
+
+    if (loggedOutUserId && req.app?.get("io")) {
+      computeAgentAvailability(loggedOutUserId)
+        .then((av) => emitAvailabilityUpdate(req.app.get("io"), av))
+        .catch(() => {});
+    }
 
     return res.status(200).json({
       success: true,
@@ -279,7 +315,10 @@ const verifyOTP = async (req, res, next) => {
       return createAccessToken(
         user,
         res,
-        "OTP login successful"
+        "OTP login successful",
+        "24h",
+        24 * 60 * 60 * 1000,
+        req
       );
     }
 

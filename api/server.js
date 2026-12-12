@@ -3,6 +3,7 @@ const dotenv = require("dotenv");
 dotenv.config();
 
 const express = require("express");
+const http = require("http");
 const cookieParser = require("cookie-parser");
 const cors = require("cors");
 
@@ -20,6 +21,16 @@ const pushRoutes = require("../router/pushRoutes");
 const themeRoute = require("../router/themeRoute");
 const impersonationRoute = require("../router/impersonationRoute");
 const notificationRoute = require("../router/notificationRoute");
+const internalChatRoute = require("../router/internalChatRoute");
+const adminInternalCommsRoute = require("../router/adminInternalCommsRoute");
+const attendanceRoute = require("../router/attendanceRoute");
+const {
+  publicDashboardDesignRouter,
+  adminDashboardDesignRouter,
+} = require("../router/dashboardDesignRoute");
+const ticketTransferRoute = require("../router/ticketTransferRoute");
+const { initSocketServer } = require("../socket/socket");
+const { startPhotoCleanupScheduler } = require("../utils/attendanceCleanupJob");
 
 const app = express();
 
@@ -47,7 +58,7 @@ app.use(
   })
 );
 
-app.use(express.json());
+app.use(express.json({ limit: "8mb" }));
 app.use(cookieParser());
 
 // Health check
@@ -71,6 +82,12 @@ app.use("/api/ai", aiRoute);
 app.use("/api/theme", themeRoute);
 app.use("/api/impersonation", impersonationRoute);
 app.use("/api/notifications", notificationRoute);
+app.use("/api/internal-chat", internalChatRoute);
+app.use("/api/admin/internal-comms", adminInternalCommsRoute);
+app.use("/api/attendance", attendanceRoute);
+app.use("/api/dashboard-design", publicDashboardDesignRouter);
+app.use("/api/admin/dashboard-design", adminDashboardDesignRouter);
+app.use("/api/ticket-transfers", ticketTransferRoute);
 
 // Error handler must be last
 app.use(errorMiddleware);
@@ -82,11 +99,22 @@ connectDB().catch((error) => {
   console.error("MongoDB Connection Failed:", error.message);
 });
 
-// Local server startup
+// Local server startup with Socket.IO
 if (require.main === module) {
   const PORT = process.env.PORT || 3000;
+  const server = http.createServer(app);
 
-  app.listen(PORT, () => {
+  initSocketServer(server, allowedOrigins)
+    .then((io) => {
+      app.set("io", io);
+    })
+    .catch((err) => {
+      console.error("Socket.IO initialization warning:", err.message);
+    });
+
+  startPhotoCleanupScheduler();
+
+  server.listen(PORT, () => {
     console.log(
       `Email Support Backend API running on port ${PORT}`
     );

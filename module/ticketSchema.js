@@ -34,6 +34,11 @@ const ticketSchema = new mongoose.Schema({
         ref: "USER",
         
     },
+    OriginalAssignedTo: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "USER",
+        default: null,
+    },
     Assigned:{
         type:Boolean,
         default:false
