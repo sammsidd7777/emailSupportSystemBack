@@ -1,9 +1,14 @@
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const jwt = require("jsonwebtoken");
+const mongoose = require("mongoose");
+const ATTENDANCE_PHOTO_BLOB = require("../module/attendancePhotoBlobSchema");
+const AppError = require("./AppError");
 
-const PRIVATE_PHOTO_DIR = path.resolve(__dirname, "../tmp/attendance-photos");
+// Never use process.cwd() or __dirname (/var/task on Vercel); os.tmpdir() is only for optional scratch cleanup.
+const PRIVATE_PHOTO_DIR = path.join(os.tmpdir(), "attendance-photos");
 const MAX_PHOTO_SIZE_BYTES = 5 * 1024 * 1024;
 const ALLOWED_MIME_EXT = {
   "image/jpeg": "jpg",
@@ -11,9 +16,14 @@ const ALLOWED_MIME_EXT = {
   "image/webp": "webp",
 };
 
-function ensurePrivatePhotoDir() {
-  if (!fs.existsSync(PRIVATE_PHOTO_DIR)) {
-    fs.mkdirSync(PRIVATE_PHOTO_DIR, { recursive: true });
+function assertBlobStorageReady() {
+  const isMockedCreate =
+    ATTENDANCE_PHOTO_BLOB.create !== mongoose.Model.create;
+  if (!isMockedCreate && mongoose.connection.readyState !== 1) {
+    throw new AppError(
+      "Photo storage provider is temporarily unavailable. Please try again.",
+      503
+    );
   }
 }
 
@@ -47,16 +57,16 @@ function parseAndValidatePhotoInput(photoData) {
     return { valid: false, message: "Live photo capture is required." };
   }
 
-  const match = photoData.match(/^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/i);
+  const match = photoData.match(
+    /^data:(image\/(?:jpeg|jpg|png|webp));base64,([A-Za-z0-9+/=]+)$/i
+  );
   if (!match) {
     return {
       valid: false,
-      message: "Invalid photo format. Captured photo must be a JPEG, PNG, or WebP image.",
+      message:
+        "Invalid photo format. Captured photo must be a JPEG, PNG, or WebP image.",
     };
   }
-
-  let declaredMime = match[1].toLowerCase();
-  if (declaredMime === "image/jpg") declaredMime = "image/jpeg";
 
   const buffer = Buffer.from(match[2], "base64");
   if (!buffer.length || buffer.length > MAX_PHOTO_SIZE_BYTES) {
@@ -70,7 +80,8 @@ function parseAndValidatePhotoInput(photoData) {
   if (!detectedMime || !ALLOWED_MIME_EXT[detectedMime]) {
     return {
       valid: false,
-      message: "Captured file content is not a valid JPEG, PNG, or WebP image.",
+      message:
+        "Captured file content is not a valid JPEG, PNG, or WebP image.",
     };
   }
 
@@ -82,17 +93,34 @@ function parseAndValidatePhotoInput(photoData) {
   };
 }
 
-function writeTempPhotoFile({ buffer, mimeType, agentId, photoType }) {
-  ensurePrivatePhotoDir();
+function generateStorageKey({ agentId, photoType, mimeType }) {
   const ext = ALLOWED_MIME_EXT[mimeType] || "jpg";
   const rand = crypto.randomBytes(12).toString("hex");
   const safeAgent = String(agentId).replace(/[^a-zA-Z0-9]/g, "").slice(-12);
   const safeType = photoType === "CHECK_OUT" ? "out" : "in";
-  const storageKey = `${safeAgent}-${safeType}-${Date.now()}-${rand}.${ext}`;
-  const fullPath = path.join(PRIVATE_PHOTO_DIR, path.basename(storageKey));
+  return `${safeAgent}-${safeType}-${Date.now()}-${rand}.${ext}`;
+}
 
-  fs.writeFileSync(fullPath, buffer);
-  return { storageKey, fullPath, size: buffer.length, mimeType };
+async function writeTempPhotoFile({
+  buffer,
+  mimeType,
+  agentId,
+  photoType,
+  expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000),
+}) {
+  assertBlobStorageReady();
+  const storageKey = generateStorageKey({ agentId, photoType, mimeType });
+
+  await ATTENDANCE_PHOTO_BLOB.create({
+    storageKey,
+    agentId,
+    mimeType,
+    size: buffer.length,
+    data: buffer,
+    expiresAt,
+  });
+
+  return { storageKey, size: buffer.length, mimeType };
 }
 
 function resolveTempPhotoPath(storageKey) {
@@ -102,23 +130,73 @@ function resolveTempPhotoPath(storageKey) {
   return path.join(PRIVATE_PHOTO_DIR, safeName);
 }
 
-function deleteTempPhotoFile(storageKey) {
-  const fullPath = resolveTempPhotoPath(storageKey);
-  if (!fullPath) return { deleted: true, missing: true };
-  try {
-    fs.unlinkSync(fullPath);
-    return { deleted: true, missing: false };
-  } catch (err) {
-    if (err.code === "ENOENT") {
-      return { deleted: true, missing: true };
-    }
-    throw err;
-  }
+function toNodeBuffer(raw) {
+  if (!raw) return null;
+  if (Buffer.isBuffer(raw)) return raw;
+  if (raw.buffer && Buffer.isBuffer(raw.buffer)) return raw.buffer;
+  if (raw._bsontype === "Binary" && raw.buffer) return Buffer.from(raw.buffer);
+  if (Array.isArray(raw?.data)) return Buffer.from(raw.data);
+  if (typeof raw === "string") return Buffer.from(raw, "base64");
+  return Buffer.from(raw);
 }
 
-function tempPhotoExists(storageKey) {
+async function readTempPhotoBuffer(storageKey) {
+  if (!storageKey || typeof storageKey !== "string") return null;
+
+  assertBlobStorageReady();
+  const blob = await ATTENDANCE_PHOTO_BLOB.findOne({ storageKey }).lean();
+  if (blob?.data) {
+    const buffer = toNodeBuffer(blob.data);
+    if (buffer?.length) {
+      return { buffer, mimeType: blob.mimeType };
+    }
+  }
+
+  // Fallback check in os.tmpdir() only if a file was staged locally
   const fullPath = resolveTempPhotoPath(storageKey);
-  return Boolean(fullPath && fs.existsSync(fullPath));
+  if (fullPath && fs.existsSync(fullPath)) {
+    return { buffer: fs.readFileSync(fullPath), mimeType: null };
+  }
+  return null;
+}
+
+async function deleteTempPhotoFile(storageKey) {
+  if (!storageKey || typeof storageKey !== "string") {
+    return { deleted: true, missing: true };
+  }
+
+  let deletedFromBlob = false;
+  if (
+    ATTENDANCE_PHOTO_BLOB.deleteOne !== mongoose.Model.deleteOne ||
+    mongoose.connection.readyState === 1
+  ) {
+    const res = await ATTENDANCE_PHOTO_BLOB.deleteOne({ storageKey });
+    deletedFromBlob = Boolean(res?.deletedCount);
+  }
+
+  let deletedFromDisk = false;
+  const fullPath = resolveTempPhotoPath(storageKey);
+  if (fullPath) {
+    try {
+      fs.unlinkSync(fullPath);
+      deletedFromDisk = true;
+    } catch (err) {
+      if (err.code !== "ENOENT") {
+        throw err;
+      }
+    }
+  }
+
+  return {
+    deleted: true,
+    missing: !deletedFromBlob && !deletedFromDisk,
+  };
+}
+
+async function tempPhotoExists(storageKey) {
+  if (!storageKey || typeof storageKey !== "string") return false;
+  const blob = await readTempPhotoBuffer(storageKey);
+  return Boolean(blob?.buffer?.length);
 }
 
 function signPhotoAccessToken(photoId, viewerId, ttlSeconds = 120) {
@@ -146,6 +224,7 @@ module.exports = {
   MAX_PHOTO_SIZE_BYTES,
   parseAndValidatePhotoInput,
   writeTempPhotoFile,
+  readTempPhotoBuffer,
   resolveTempPhotoPath,
   deleteTempPhotoFile,
   tempPhotoExists,

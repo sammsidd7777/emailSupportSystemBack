@@ -13,9 +13,8 @@ const {
 const {
   parseAndValidatePhotoInput,
   writeTempPhotoFile,
+  readTempPhotoBuffer,
   deleteTempPhotoFile,
-  resolveTempPhotoPath,
-  tempPhotoExists,
   signPhotoAccessToken,
   verifyPhotoAccessToken,
 } = require("../utils/attendanceStorage");
@@ -140,12 +139,13 @@ const checkInWithPhoto = async (req, res, next) => {
     const retentionHours = await getPhotoRetentionHours();
     const expiresAt = new Date(now.getTime() + retentionHours * 60 * 60 * 1000);
 
-    // Write photo file to private temp storage FIRST
-    const stored = writeTempPhotoFile({
+    // Upload photo to persistent temporary storage FIRST
+    const stored = await writeTempPhotoFile({
       buffer: parsedPhoto.buffer,
       mimeType: parsedPhoto.mimeType,
       agentId,
       photoType: "CHECK_IN",
+      expiresAt,
     });
     writtenStorageKey = stored.storageKey;
 
@@ -206,7 +206,7 @@ const checkInWithPhoto = async (req, res, next) => {
     }
     if (writtenStorageKey) {
       try {
-        deleteTempPhotoFile(writtenStorageKey);
+        await deleteTempPhotoFile(writtenStorageKey);
       } catch {
         /* ignore rollback unlink error */
       }
@@ -400,12 +400,13 @@ const checkOutWithPhoto = async (req, res, next) => {
     );
     const totalWorkMinutes = Math.max(0, grossMinutes - totalBreakMinutes);
 
-    // Write photo to private temp storage FIRST
-    const stored = writeTempPhotoFile({
+    // Upload photo to persistent temporary storage FIRST
+    const stored = await writeTempPhotoFile({
       buffer: parsedPhoto.buffer,
       mimeType: parsedPhoto.mimeType,
       agentId,
       photoType: "CHECK_OUT",
+      expiresAt,
     });
     writtenStorageKey = stored.storageKey;
 
@@ -471,7 +472,7 @@ const checkOutWithPhoto = async (req, res, next) => {
     }
     if (writtenStorageKey) {
       try {
-        deleteTempPhotoFile(writtenStorageKey);
+        await deleteTempPhotoFile(writtenStorageKey);
       } catch {
         /* ignore rollback unlink error */
       }
@@ -483,6 +484,7 @@ const checkOutWithPhoto = async (req, res, next) => {
 // 6. Admin: Live Attendance & Centralized Availability Overview
 const getAdminAttendanceOverview = async (req, res, next) => {
   try {
+    await runExpiredPhotoCleanup().catch(() => {});
     const dateKey = String(req.query.date || getDateKey()).trim();
     const viewerId = req.user._id;
 
@@ -541,6 +543,7 @@ const getAdminAttendanceOverview = async (req, res, next) => {
 // 7. Admin: Full Attendance History (remains intact even after photos expire & delete)
 const getAdminAttendanceHistory = async (req, res, next) => {
   try {
+    await runExpiredPhotoCleanup().catch(() => {});
     const { agentId, date } = req.query;
     const viewerId = req.user._id;
     const filter = {};
@@ -614,22 +617,36 @@ const serveAttendancePhoto = async (req, res, next) => {
       return next(new AppError("Attendance photo not found.", 404));
     }
 
-    if (
+    const isExpired =
       photo.status !== "ACTIVE" ||
       new Date(photo.expiresAt).getTime() <= Date.now() ||
-      !photo.storageKey ||
-      !tempPhotoExists(photo.storageKey)
-    ) {
+      !photo.storageKey;
+
+    if (isExpired) {
+      if (photo.storageKey) {
+        await deleteTempPhotoFile(photo.storageKey).catch(() => {});
+        photo.status = "EXPIRED";
+        photo.deletedAt = photo.deletedAt || new Date();
+        photo.storageKey = "";
+        await photo.save().catch(() => {});
+      }
       return next(
         new AppError("Photo expired and is no longer available.", 410)
       );
     }
 
-    const filePath = resolveTempPhotoPath(photo.storageKey);
+    const stored = await readTempPhotoBuffer(photo.storageKey);
+    if (!stored?.buffer?.length) {
+      return next(
+        new AppError("Photo expired and is no longer available.", 410)
+      );
+    }
+
     res.setHeader("Content-Type", photo.mimeType);
+    res.setHeader("Content-Length", stored.buffer.length);
     res.setHeader("Cache-Control", "private, no-store, no-cache, must-revalidate");
     res.setHeader("X-Content-Type-Options", "nosniff");
-    return res.sendFile(filePath);
+    return res.status(200).send(stored.buffer);
   } catch (error) {
     return next(error);
   }

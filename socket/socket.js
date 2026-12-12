@@ -116,7 +116,12 @@ async function initSocketServer(httpServer, allowedOrigins = new Set()) {
     const activeCallRooms = new Set();
 
     socket.join(`user:${userId}`);
-    if (socket.user.Role === "admin" && !socket.isImpersonating) {
+    const roleLower = String(socket.user.Role || "").toLowerCase();
+    const agentRoleLower = String(socket.user.AgentRole || "").toLowerCase();
+    if (
+      (roleLower === "admin" || roleLower === "tl" || agentRoleLower === "tl") &&
+      !socket.isImpersonating
+    ) {
       socket.join("admin:attendance");
     }
 

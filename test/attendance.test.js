@@ -2,7 +2,6 @@ process.env.JWT_SECRET = process.env.JWT_SECRET || "test-attendance-secret";
 
 const { test, before, after, beforeEach } = require("node:test");
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
 const jwt = require("jsonwebtoken");
 const mongoose = require("mongoose");
 
@@ -13,8 +12,8 @@ const TICKETMESSAGE = require("../module/ticketMessageSchema");
 const AGENT_SESSION = require("../module/agentSessionSchema");
 const ATTENDANCE = require("../module/attendanceSchema");
 const ATTENDANCE_PHOTO = require("../module/attendancePhotoSchema");
+const ATTENDANCE_PHOTO_BLOB = require("../module/attendancePhotoBlobSchema");
 const ATTENDANCE_SETTINGS = require("../module/attendanceSettingsSchema");
-const { resolveTempPhotoPath } = require("../utils/attendanceStorage");
 const { runExpiredPhotoCleanup } = require("../utils/attendanceCleanupJob");
 
 const oid = (n) => `64c0000000000000000000${String(n).padStart(2, "0")}`;
@@ -42,6 +41,7 @@ const users = {
 const sessionsStore = [];
 const attendanceStore = [];
 const photosStore = [];
+const photoBlobsStore = [];
 const ticketsStore = [];
 let settingsDoc = { key: "default", photoRetentionHours: 24 };
 
@@ -157,7 +157,6 @@ function makeQuery(store, filter = {}, single = false) {
 }
 
 let server, baseUrl;
-const createdTempFiles = new Set();
 
 function makeCookie(userId, sessionId = null) {
   const payload = sessionId ? { id: userId, sid: sessionId } : { id: userId };
@@ -235,7 +234,6 @@ before(async () => {
   ATTENDANCE_PHOTO.create = async (data) => {
     const doc = { _id: newId(), ...data };
     photosStore.push(doc);
-    if (doc.storageKey) createdTempFiles.add(doc.storageKey);
     return wrap(doc, photosStore);
   };
   ATTENDANCE_PHOTO.findById = async (id) => {
@@ -246,6 +244,25 @@ before(async () => {
   ATTENDANCE_PHOTO.deleteOne = async ({ _id }) => {
     const idx = photosStore.findIndex((x) => String(x._id) === String(_id));
     if (idx >= 0) photosStore.splice(idx, 1);
+  };
+
+  ATTENDANCE_PHOTO_BLOB.create = async (data) => {
+    const doc = {
+      _id: newId(),
+      ...data,
+      data: Buffer.isBuffer(data.data) ? Buffer.from(data.data) : Buffer.from(data.data || []),
+    };
+    photoBlobsStore.push(doc);
+    return doc;
+  };
+  ATTENDANCE_PHOTO_BLOB.findOne = (f = {}) => makeQuery(photoBlobsStore, f, true);
+  ATTENDANCE_PHOTO_BLOB.deleteOne = async ({ storageKey }) => {
+    const idx = photoBlobsStore.findIndex((x) => String(x.storageKey) === String(storageKey));
+    if (idx >= 0) {
+      photoBlobsStore.splice(idx, 1);
+      return { deletedCount: 1 };
+    }
+    return { deletedCount: 0 };
   };
 
   ATTENDANCE_SETTINGS.findOne = () => ({
@@ -281,16 +298,6 @@ before(async () => {
 });
 
 after(async () => {
-  for (const key of createdTempFiles) {
-    const p = resolveTempPhotoPath(key);
-    if (p && fs.existsSync(p)) {
-      try {
-        fs.unlinkSync(p);
-      } catch {
-        /* ignore */
-      }
-    }
-  }
   await new Promise((r) => server.close(r));
 });
 
@@ -298,6 +305,7 @@ beforeEach(() => {
   sessionsStore.length = 0;
   attendanceStore.length = 0;
   photosStore.length = 0;
+  photoBlobsStore.length = 0;
   ticketsStore.length = 0;
   settingsDoc = { key: "default", photoRetentionHours: 24 };
 });
@@ -365,7 +373,8 @@ test("1-6: Mandatory check-in/out photo enforcement, duplicate blocks, break eli
   assert.equal(validIn.status, 201);
   assert.equal(validIn.json.availability.state, "AVAILABLE");
   assert.equal(photosStore.length, 1);
-  assert.ok(fs.existsSync(resolveTempPhotoPath(photosStore[0].storageKey)));
+  assert.equal(photoBlobsStore.length, 1);
+  assert.equal(photoBlobsStore[0].storageKey, photosStore[0].storageKey);
 
   // Duplicate check-in -> Blocked (409)
   const dupIn = await api(
@@ -472,8 +481,10 @@ test("7-8: Admin photo viewing permissions, signed URLs, automatic expiry deleti
   assert.equal(inRes.status, 201);
 
   const storedKey = photosStore[0].storageKey;
-  const fullPath = resolveTempPhotoPath(storedKey);
-  assert.equal(fs.existsSync(fullPath), true);
+  assert.equal(
+    photoBlobsStore.some((b) => b.storageKey === storedKey),
+    true
+  );
 
   // Authorized Admin views overview + signed photo file BEFORE expiry
   const overviewBefore = await api("GET", "/attendance/admin/overview", undefined, adminCookie);
@@ -498,8 +509,11 @@ test("7-8: Admin photo viewing permissions, signed URLs, automatic expiry deleti
   const cleanupSummary = await runExpiredPhotoCleanup();
   assert.equal(cleanupSummary.deletedCount, 1);
 
-  // Actual file on disk MUST be deleted
-  assert.equal(fs.existsSync(fullPath), false);
+  // Actual stored image blob MUST be deleted
+  assert.equal(
+    photoBlobsStore.some((b) => b.storageKey === storedKey),
+    false
+  );
 
   // Fetching expired photo URL now returns 410 Gone
   const imgAfterExpiry = await api("GET", viewUrl, undefined, adminCookie);
@@ -516,4 +530,67 @@ test("7-8: Admin photo viewing permissions, signed URLs, automatic expiry deleti
   const logoutRes = await api("POST", "/auth/logout", undefined, a1Cookie);
   assert.equal(logoutRes.status, 200);
   assert.equal(sessionsStore[0].status, "LOGGED_OUT");
+});
+
+test("9-10: Storage failure blocks check-in without orphan attendance, and check-out without check-in is blocked", async () => {
+  sessionsStore.push({
+    _id: newId(),
+    userId: AGENT2_ID,
+    sessionId: "sess-a2",
+    status: "ACTIVE",
+    loggedInAt: new Date(),
+    expiresAt: new Date(Date.now() + 3600 * 1000),
+  });
+  const a2Cookie = makeCookie(AGENT2_ID, "sess-a2");
+
+  // Check-out without check-in must fail cleanly (409)
+  const outWithoutIn = await api(
+    "POST",
+    "/attendance/check-out",
+    { photoData: VALID_JPEG_BASE64 },
+    a2Cookie
+  );
+  assert.equal(outWithoutIn.status, 409);
+
+  // Storage outage during check-in must fail and create zero attendance/photo records
+  const originalBlobCreate = ATTENDANCE_PHOTO_BLOB.create;
+  ATTENDANCE_PHOTO_BLOB.create = async () => {
+    throw new Error("Simulated object storage failure");
+  };
+
+  try {
+    const failedIn = await api(
+      "POST",
+      "/attendance/check-in",
+      { photoData: VALID_JPEG_BASE64 },
+      a2Cookie
+    );
+    assert.equal(failedIn.status, 500);
+    assert.equal(attendanceStore.length, 0);
+    assert.equal(photosStore.length, 0);
+    assert.equal(photoBlobsStore.length, 0);
+  } finally {
+    ATTENDANCE_PHOTO_BLOB.create = originalBlobCreate;
+  }
+
+  // Compensating rollback if ATTENDANCE.create fails after photo upload succeeds
+  const originalAttCreate = ATTENDANCE.create;
+  ATTENDANCE.create = async () => {
+    throw new Error("Simulated attendance write failure");
+  };
+
+  try {
+    const failedAtt = await api(
+      "POST",
+      "/attendance/check-in",
+      { photoData: VALID_JPEG_BASE64 },
+      a2Cookie
+    );
+    assert.equal(failedAtt.status, 500);
+    assert.equal(attendanceStore.length, 0);
+    assert.equal(photosStore.length, 0);
+    assert.equal(photoBlobsStore.length, 0);
+  } finally {
+    ATTENDANCE.create = originalAttCreate;
+  }
 });
