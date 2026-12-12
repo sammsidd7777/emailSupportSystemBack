@@ -57,7 +57,7 @@ app.use(
   })
 );
 
-app.use(express.json({ limit: "8mb" }));
+app.use(express.json({ limit: "10mb" }));
 app.use(cookieParser());
 
 // Health check
@@ -113,6 +113,16 @@ if (require.main === module) {
     });
 
   startPhotoCleanupScheduler();
+
+  server.on("error", (err) => {
+    if (err.code === "EADDRINUSE") {
+      console.error(
+        `Port ${PORT} is already in use. Another backend instance is already running — stop it first or free port ${PORT}.`
+      );
+      process.exit(1);
+    }
+    throw err;
+  });
 
   server.listen(PORT, () => {
     console.log(

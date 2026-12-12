@@ -1,9 +1,14 @@
 
 # Environment variables and secrets
 !.env.example
+<<<<<<< HEAD
+.env
+.env.*
+=======
 
 .env
 
+>>>>>>> 5f71e6d4932e06672309bca746b3e35fa46e959b
 # Dependencies
 node_modules/
 
@@ -28,3 +33,6 @@ coverage/
 tmp/
 temp/
 config.bat
+
+
+
