@@ -382,17 +382,6 @@ const bulkAssignTickets = async (req, res, next) => {
       return next(new AppError("Cannot assign tickets to an inactive agent", 400));
     }
 
-    const availability = await computeAgentAvailability(agentId);
-    if (!availability.eligibleForTickets) {
-      return next(
-        new AppError(
-          availability.reason ||
-            `Agent is unavailable (${availability.state}) for bulk assignment.`,
-          409
-        )
-      );
-    }
-
     const result = await TICKET.updateMany(
       {
         _id: { $in: ticketIds },
@@ -423,8 +412,8 @@ const bulkAssignTickets = async (req, res, next) => {
 
 const autoAssignTickets = async (req, res, next) => {
   try {
-    // 1. Fetch all active support agents and filter to AVAILABLE (logged in + checked in + not on break)
-    const allAgents = await USER.find({
+    // 1. Fetch all active support agents
+    const agents = await USER.find({
       Role: "supportAgent",
       Status: { $ne: false },
     });
