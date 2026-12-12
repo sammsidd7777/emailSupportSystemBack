@@ -1,7 +1,9 @@
 const jwt = require("jsonwebtoken");
 const AppError = require("../utils/AppError");
 const USER = require("../module/userSchema");
+const AGENT_SESSION = require("../module/agentSessionSchema");
 const IMPERSONATION_SESSION = require("../module/impersonationSessionSchema");
+const { computeAgentAvailability, emitAvailabilityUpdate } = require("../utils/agentAvailability");
 const {
   IMPERSONATION_COOKIE_NAME,
   getCookieOptions,
@@ -35,6 +37,33 @@ const protect = async (req, res, next) => {
     }
 
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
+
+    if (decoded.sid) {
+      const authSession = await AGENT_SESSION.findOne({ sessionId: decoded.sid });
+      if (authSession) {
+        if (authSession.status === "LOGGED_OUT") {
+          res.clearCookie("token", getCookieOptions());
+          return next(new AppError("Session logged out. Please login again.", 401));
+        }
+        if (
+          authSession.status === "EXPIRED" ||
+          new Date(authSession.expiresAt).getTime() <= Date.now()
+        ) {
+          if (authSession.status !== "EXPIRED") {
+            authSession.status = "EXPIRED";
+            await authSession.save();
+          }
+          res.clearCookie("token", getCookieOptions());
+          if (req.app?.get("io")) {
+            computeAgentAvailability(decoded.id)
+              .then((av) => emitAvailabilityUpdate(req.app.get("io"), av))
+              .catch(() => {});
+          }
+          return next(new AppError("Session expired. Please login again.", 401));
+        }
+      }
+    }
+
     const primaryUser = await USER.findById(decoded.id);
 
     if (!primaryUser || primaryUser.Status === false) {
@@ -236,10 +265,15 @@ const protect = async (req, res, next) => {
   }
 };
 
-const authorize = (role) => {
+const authorize = (...roles) => {
+  const allowedRoles = roles.flat();
   return async (req, res, next) => {
     try {
-      if (req.impersonation?.isImpersonating && role === "admin") {
+      if (
+        req.impersonation?.isImpersonating &&
+        allowedRoles.length === 1 &&
+        allowedRoles[0] === "admin"
+      ) {
         return next(
           new AppError(
             "Admin permissions are restricted while viewing as an agent.",
@@ -256,7 +290,7 @@ const authorize = (role) => {
         return next(new AppError("User not found", 404));
       }
 
-      if (user.Role !== role) {
+      if (!allowedRoles.includes(user.Role)) {
         return next(new AppError("You are not authorized", 403));
       }
 

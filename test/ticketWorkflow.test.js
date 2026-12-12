@@ -17,6 +17,8 @@ const app = require("../api/server");
 const USER = require("../module/userSchema");
 const TICKET = require("../module/ticketSchema");
 const TICKETMESSAGE = require("../module/ticketMessageSchema");
+const AGENT_SESSION = require("../module/agentSessionSchema");
+const ATTENDANCE = require("../module/attendanceSchema");
 
 const ADMIN_ID = "64a000000000000000000011";
 const AGENT1_ID = "64a000000000000000000012";
@@ -167,6 +169,8 @@ const originals = {
   ticketUpdateMany: TICKET.updateMany,
   msgCreate: TICKETMESSAGE.create,
   msgFindOne: TICKETMESSAGE.findOne,
+  sessionFindOne: AGENT_SESSION.findOne,
+  attendanceFindOne: ATTENDANCE.findOne,
 };
 
 let server, base;
@@ -229,6 +233,32 @@ before(async () => {
   };
   TICKETMESSAGE.findOne = (f = {}) => makeSingleQuery(messagesStore, f);
 
+  AGENT_SESSION.findOne = ({ userId } = {}) => ({
+    sort: async () =>
+      [AGENT1_ID, AGENT2_ID].includes(String(userId))
+        ? {
+            _id: oid(),
+            userId,
+            sessionId: `sess-${userId}`,
+            status: "ACTIVE",
+            expiresAt: new Date(Date.now() + 3600 * 1000),
+          }
+        : null,
+  });
+
+  ATTENDANCE.findOne = ({ agentId } = {}) => ({
+    sort: async () =>
+      [AGENT1_ID, AGENT2_ID].includes(String(agentId))
+        ? {
+            _id: oid(),
+            agentId,
+            status: "CHECKED_IN",
+            checkInAt: new Date(),
+            checkOutAt: null,
+          }
+        : null,
+  });
+
   server = app.listen(0);
   await new Promise((r) => server.once("listening", r));
   base = `http://127.0.0.1:${server.address().port}`;
@@ -247,6 +277,8 @@ after(async () => {
   TICKET.updateMany = originals.ticketUpdateMany;
   TICKETMESSAGE.create = originals.msgCreate;
   TICKETMESSAGE.findOne = originals.msgFindOne;
+  AGENT_SESSION.findOne = originals.sessionFindOne;
+  ATTENDANCE.findOne = originals.attendanceFindOne;
   await new Promise((r) => server.close(r));
 });
 
