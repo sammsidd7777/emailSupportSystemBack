@@ -1,7 +1,7 @@
 {
   "scripts": {
-    "dev": "node --max-old-space-size=512 api/server.js",
-    "start": "node --max-old-space-size=512 api/server.js",
+    "dev": "node api/server.js",
+    "start": "node api/server.js",
     "test": "node --test"
   },
   "dependencies": {
