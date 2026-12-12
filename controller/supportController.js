@@ -449,14 +449,8 @@ const updateTicketStatus = async (req, res, next) => {
     if (normalizedStatus === "resolved") {
       ticket.ResolvedAt = ticket.ResolvedAt || new Date();
       ticket.ClosedAt = null;
-      if (ticket.EscalationStatus && ticket.EscalationStatus !== "NONE") {
-        ticket.EscalationStatus = "RESOLVED";
-      }
     } else if (normalizedStatus === "closed") {
       ticket.ClosedAt = new Date();
-      if (ticket.EscalationStatus && ticket.EscalationStatus !== "NONE") {
-        ticket.EscalationStatus = "RESOLVED";
-      }
     } else {
       ticket.ResolvedAt = null;
       ticket.ClosedAt = null;
@@ -719,17 +713,6 @@ const claimTicketByAgent = async (req, res, next) => {
       );
     }
 
-    const availability = await computeAgentAvailability(agentId);
-    if (!availability.eligibleForTickets) {
-      return next(
-        new AppError(
-          availability.reason ||
-            `You are currently ${availability.state} and cannot claim new tickets.`,
-          409
-        )
-      );
-    }
-
     const claimedTicket = await TICKET.findOneAndUpdate(
       {
         _id: ticketId,
@@ -739,7 +722,6 @@ const claimTicketByAgent = async (req, res, next) => {
       {
         $set: {
           AssignedTo: agent._id,
-          OriginalAssignedTo: agent._id,
           Assigned: true,
           Status: "in_progress",
         },
@@ -755,27 +737,6 @@ const claimTicketByAgent = async (req, res, next) => {
         )
       );
     }
-
-    await recordTicketHistoryEvent({
-      ticketId: claimedTicket._id,
-      actionType: "AGENT_CLAIMED",
-      fromAgentId: null,
-      toAgentId: agent._id,
-      fromRole: "system",
-      toRole: "supportAgent",
-      performedBy: agent._id,
-      reason: "Agent self-claimed unassigned ticket",
-      priorityLevel: claimedTicket.Priority,
-      previousStatus: "open",
-      newStatus: "in_progress",
-    });
-
-    emitTicketSocketUpdate(req.app?.get("io"), {
-      event: "ticket:ownership-changed",
-      userIds: [agent._id],
-      broadcastToAll: true,
-      payload: { ticketId: String(claimedTicket._id), newOwnerId: String(agent._id) },
-    });
 
     return res.status(200).json({
       success: true,

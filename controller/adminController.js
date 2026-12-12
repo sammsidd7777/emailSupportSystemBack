@@ -382,17 +382,6 @@ const bulkAssignTickets = async (req, res, next) => {
       return next(new AppError("Cannot assign tickets to an inactive agent", 400));
     }
 
-    const availability = await computeAgentAvailability(agentId);
-    if (!availability.eligibleForTickets) {
-      return next(
-        new AppError(
-          availability.reason ||
-            `Agent is unavailable (${availability.state}) for bulk assignment.`,
-          409
-        )
-      );
-    }
-
     const result = await TICKET.updateMany(
       {
         _id: { $in: ticketIds },
@@ -423,27 +412,32 @@ const bulkAssignTickets = async (req, res, next) => {
 
 const autoAssignTickets = async (req, res, next) => {
   try {
-    // 1. Fetch all active support agents and filter to AVAILABLE (logged in + checked in + not on break)
-    const allAgents = await USER.find({
+    // 1. Fetch all active support agents
+    const activeAgents = await USER.find({
       Role: "supportAgent",
       Status: { $ne: false },
     });
 
-    if (!allAgents.length) {
+    if (!activeAgents.length) {
       return next(new AppError("No agents available", 404));
     }
 
+    // 2. Check agent availability
     const availabilityChecks = await Promise.all(
-      allAgents.map(async (a) => ({
-        agent: a,
-        availability: await computeAgentAvailability(a._id),
+      activeAgents.map(async (agent) => ({
+        agent,
+        availability: await computeAgentAvailability(agent._id),
       }))
     );
-    const agents = availabilityChecks
-      .filter((entry) => entry.availability.eligibleForTickets)
+
+    // Keep only agents eligible for ticket assignment
+    const eligibleAgents = availabilityChecks
+      .filter(
+        (entry) => entry.availability?.eligibleForTickets
+      )
       .map((entry) => entry.agent);
 
-    if (!agents.length) {
+    if (!eligibleAgents.length) {
       return next(
         new AppError(
           "No checked-in available support agents are currently eligible for auto-assignment.",
@@ -452,7 +446,7 @@ const autoAssignTickets = async (req, res, next) => {
       );
     }
 
-    // 2. Fetch unassigned tickets
+    // 3. Fetch unassigned tickets
     const tickets = await TICKET.find({
       $or: [
         { AssignedTo: { $exists: false } },
@@ -469,10 +463,10 @@ const autoAssignTickets = async (req, res, next) => {
       });
     }
 
-    // 3. Assign tickets using round-robin
+    // 4. Assign tickets using round-robin
     const assignments = await Promise.all(
       tickets.map(async (ticket, index) => {
-        const agent = agents[index % agents.length];
+        const agent = eligibleAgents[index % eligibleAgents.length];
 
         const updatedTicket = await TICKET.findOneAndUpdate(
           {
@@ -499,10 +493,10 @@ const autoAssignTickets = async (req, res, next) => {
     // Remove tickets that could not be assigned
     const assignedTickets = assignments.filter(Boolean);
 
-    // 4. Prepare dashboard URL
+    // 5. Prepare dashboard URL
     const frontendUrl = process.env.CLIENT_URL?.replace(/\/+$/, "");
 
-    // 5. Send emails to both agent and customer
+    // 6. Send emails to agents and customers
     const emailResults = await Promise.all(
       assignedTickets.map(async (ticket) => {
         const agent = ticket.AssignedTo;
@@ -562,7 +556,7 @@ const autoAssignTickets = async (req, res, next) => {
       })
     );
 
-    // 6. Count successful emails
+    // 7. Count successful and failed emails
     const allEmailResults = emailResults.flat();
 
     const emailsSent = allEmailResults.filter(
@@ -571,22 +565,21 @@ const autoAssignTickets = async (req, res, next) => {
 
     const emailsFailed = allEmailResults.length - emailsSent;
 
+    // 8. Send response
     return res.status(200).json({
       success: true,
       message: "Tickets automatically assigned successfully",
-
       assignedCount: assignedTickets.length,
-      totalAgents: agents.length,
+      totalAgents: eligibleAgents.length,
       totalTickets: tickets.length,
-
       emailsSent,
       emailsFailed,
     });
-
   } catch (error) {
     return next(error);
   }
 };
+
 
 
 
