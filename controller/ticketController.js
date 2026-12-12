@@ -227,16 +227,6 @@ const assignTicket = async (req, res, next) => {
       );
     }
 
-    if (!availability.eligibleForTickets) {
-      return next(
-        new AppError(
-          availability.reason ||
-            `Agent is unavailable (${availability.state}) and cannot receive tickets.`,
-          409
-        )
-      );
-    }
-
     // Validate ticket status
     const currentStatus = String(ticket.Status || "")
       .toLowerCase()
