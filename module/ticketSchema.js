@@ -43,44 +43,6 @@ const ticketSchema = new mongoose.Schema({
         type:Boolean,
         default:false
     },
-    EscalationStatus: {
-        type: String,
-        enum: [
-            "NONE",
-            "ESCALATED_TO_ADMIN",
-            "UNDER_ADMIN_REVIEW",
-            "RETURNED_TO_AGENT",
-            "RESOLVED",
-        ],
-        default: "NONE",
-    },
-    EscalatedBy: {
-        type: mongoose.Schema.Types.ObjectId,
-        ref: "USER",
-        default: null,
-    },
-    EscalatedAt: {
-        type: Date,
-        default: null,
-    },
-    EscalationReason: {
-        type: String,
-        trim: true,
-        default: "",
-    },
-    EscalationDescription: {
-        type: String,
-        trim: true,
-        default: "",
-    },
-    TransferCount: {
-        type: Number,
-        default: 0,
-    },
-    LastTransferredAt: {
-        type: Date,
-        default: null,
-    },
     Category: {
         type: mongoose.Schema.Types.ObjectId,
         ref:"CATEGORY",
