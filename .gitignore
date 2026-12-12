@@ -1,7 +1,8 @@
 
 # Environment variables and secrets
 !.env.example
-
+.env
+.env.*
 # Dependencies
 node_modules/
 
@@ -26,3 +27,6 @@ coverage/
 tmp/
 temp/
 config.bat
+
+
+
